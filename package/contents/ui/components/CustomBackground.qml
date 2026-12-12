@@ -23,13 +23,22 @@ Rectangle {
     property int animationDuration: Plasmoid.configuration.animationDuration
     property int animationEasingType: Easing.OutCubic
     property bool horizontal: main.horizontal
-    // use an extra id so we can track the panel and items in tray separately
-    // e.g panel[0, widget[1] widget[2] trayWidget[3 [widget[5], widget[6], widget[7]]] widget[4]]
+    readonly property int widgetMaskIndexBase: 100000
+    readonly property int trayItemMaskIndexBase: 200000
+    readonly property int trayArrowMaskIndexBase: 300000
+    // Use non-overlapping id ranges so each background owns its C++ mask region.
     property int maskIndex: {
-        if (isPanel) {
+        switch (itemType) {
+        case Enums.ItemType.PanelBgItem:
             return 0;
-        } else {
-            return (inTray ? (main.panelLayoutCount - 1 + targetIndex) : targetIndex + 1);
+        case Enums.ItemType.WidgetItem:
+            return widgetMaskIndexBase + targetIndex;
+        case Enums.ItemType.TrayItem:
+            return trayItemMaskIndexBase + targetIndex;
+        case Enums.ItemType.TrayArrow:
+            return trayArrowMaskIndexBase + targetIndex;
+        default:
+            throw new Error("Unsupported Panel Colorizer itemType: " + itemType);
         }
     }
     property int itemType
@@ -207,6 +216,7 @@ Rectangle {
     }
     // qmlformat on
     property bool backgroundClipping: isWidget && (cfg.backgroundClipping ?? false) && cfgEnabled
+    property bool maskBlurActive: isVisible && blurBehind
     property string fgColor: {
         if (inTray && fgEnabled && cfgEnabled) {
             return Utils.getColor(fgColorCfg, targetIndex, color, itemType, fgColorHolder);
@@ -236,6 +246,9 @@ Rectangle {
     }
 
     property bool throttleMaskUpdate: false
+    property int registeredMaskIndex: -1
+    property int registeredBlurIndex: -1
+    property string registeredBlurType: ""
     // `visible: false` breaks in Plasma 6.3.4, so we use `opacity: 0` instead
     // https://github.com/luisbocanegra/plasma-panel-colorizer/issues/212
     // https://bugs.kde.org/show_bug.cgi?id=502480
@@ -407,13 +420,13 @@ Rectangle {
         }
         main.recolorCountChanged.connect(recolorTimer.restart);
         main.updateMasks.connect(updateMaskDebounced);
+        updateRegisteredBlur();
+        updateMaskDebounced();
         recolorTimer.start();
     }
 
     Component.onDestruction: {
-        if (main.panelColorizer) {
-            main.panelColorizer.removeMaskRegion(maskIndex);
-        }
+        clearRegisteredState();
         main.recolorCountChanged.disconnect(recolorTimer.restart);
         main.updateMasks.disconnect(updateMaskDebounced);
         main.refreshNeeded.disconnect(recolorTimer.restart);
@@ -1047,6 +1060,11 @@ Rectangle {
     onBottomLeftRadiusChanged: updateMaskDebounced()
     onBottomRightRadiusChanged: updateMaskDebounced()
 
+    onMaskIndexChanged: {
+        clearRegisteredState();
+        updateMaskDebounced();
+    }
+
     // TODO find where does 16 and 8 come from instead of blindly hardcoding them
     property real moveX: {
         const edge = main.plasmaVersion.isLowerThan("6.2.0") ? PlasmaCore.Types.LeftEdge : PlasmaCore.Types.RightEdge;
@@ -1090,13 +1108,12 @@ Rectangle {
     }
 
     onBlurBehindChanged: {
-        if (isWidget) {
-            main.widgetsDoingBlur[maskIndex] = blurBehind;
-            main.anyWidgetDoingBlur = Object.values(main.widgetsDoingBlur).some(state => state);
-        } else if (inTray) {
-            main.trayItemsDoingBlur[maskIndex] = blurBehind;
-            main.anyTrayItemDoingBlur = Object.values(main.trayItemsDoingBlur).some(state => state);
-        }
+        updateRegisteredBlur();
+        updateMaskDebounced();
+    }
+
+    onMaskBlurActiveChanged: {
+        updateRegisteredBlur();
         updateMaskDebounced();
     }
 
@@ -1111,15 +1128,81 @@ Rectangle {
         });
     }
 
-    function updateMask() {
-        if (main.panelColorizer === null || !borderRec)
+    function clearRegisteredMask() {
+        if (registeredMaskIndex === -1)
             return;
+        const maskIndexToRemove = registeredMaskIndex;
+        registeredMaskIndex = -1;
+        if (main.panelColorizer !== null) {
+            main.panelColorizer.removeMaskRegion(maskIndexToRemove);
+        }
+    }
+
+    function updateBlurAggregate(blurType) {
+        if (blurType === "widget") {
+            main.anyWidgetDoingBlur = Object.values(main.widgetsDoingBlur).some(state => state);
+        } else if (blurType === "tray") {
+            main.anyTrayItemDoingBlur = Object.values(main.trayItemsDoingBlur).some(state => state);
+        }
+    }
+
+    function clearRegisteredBlur() {
+        if (registeredBlurIndex === -1)
+            return;
+        const blurType = registeredBlurType;
+        if (blurType === "widget") {
+            delete main.widgetsDoingBlur[registeredBlurIndex];
+        } else if (blurType === "tray") {
+            delete main.trayItemsDoingBlur[registeredBlurIndex];
+        }
+        registeredBlurIndex = -1;
+        registeredBlurType = "";
+        updateBlurAggregate(blurType);
+    }
+
+    function clearRegisteredState() {
+        clearRegisteredMask();
+        clearRegisteredBlur();
+    }
+
+    function updateRegisteredBlur() {
+        const blurType = isWidget ? "widget" : (inTray ? "tray" : "");
+        if (blurType === "") {
+            clearRegisteredBlur();
+            return;
+        }
+
+        if (registeredBlurIndex !== -1 && (registeredBlurIndex !== maskIndex || registeredBlurType !== blurType)) {
+            clearRegisteredBlur();
+        }
+
+        registeredBlurIndex = maskIndex;
+        registeredBlurType = blurType;
+        if (blurType === "widget") {
+            main.widgetsDoingBlur[registeredBlurIndex] = maskBlurActive;
+        } else if (blurType === "tray") {
+            main.trayItemsDoingBlur[registeredBlurIndex] = maskBlurActive;
+        }
+        updateBlurAggregate(blurType);
+    }
+
+    function updateMask() {
+        if (main.panelColorizer === null || !borderRec) {
+            clearRegisteredMask();
+            updateRegisteredBlur();
+            return;
+        }
         // don't try to create a mask if the widget is not visible
         // for example with PlasmaCore.Types.HiddenStatus
-        if (borderRec.width <= 0 || borderRec.height <= 0)
+        if (borderRec.width <= 0 || borderRec.height <= 0) {
+            clearRegisteredMask();
+            updateRegisteredBlur();
             return;
+        }
         position = Utils.getGlobalPosition(borderRec, main.panelElement);
-        main.panelColorizer.updatePanelMask(maskIndex, borderRec, rect.topLeftRadius, rect.topRightRadius, rect.bottomLeftRadius, rect.bottomRightRadius, Qt.point(rect.positionX - moveX, rect.positionY - moveY), 5, isVisible && blurBehind);
+        main.panelColorizer.updatePanelMask(maskIndex, borderRec, rect.topLeftRadius, rect.topRightRadius, rect.bottomLeftRadius, rect.bottomRightRadius, Qt.point(rect.positionX - moveX, rect.positionY - moveY), 5, maskBlurActive);
+        registeredMaskIndex = maskIndex;
+        updateRegisteredBlur();
     }
 
     property bool hovered: hoverHandler.hovered

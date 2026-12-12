@@ -445,7 +445,7 @@ PlasmoidItem {
         target: main.panelElement
         property: "panelMask"
         value: main.blurMask
-        when: (main.panelColorizer !== null && main.blurMask && main.panelColorizer?.hasRegions && (main.panelBgItem.cfg.blurBehind || main.anyWidgetDoingBlur || main.anyTrayItemDoingBlur))
+        when: (main.panelColorizer !== null && main.blurMask && main.panelColorizer?.hasRegions && (main.panelBgItem?.cfg?.blurBehind || main.anyWidgetDoingBlur || main.anyTrayItemDoingBlur))
     }
 
     Binding {
@@ -785,6 +785,7 @@ PlasmoidItem {
             Plasmoid.configuration.pluginFound = pluginFound;
             Plasmoid.configuration.writeConfig();
         }
+        Qt.callLater(updateMasks);
         Qt.callLater(applyStockPanelSettings);
         Utils.delay(500, () => {
             updateContextualActions(configureFromAllWidgets);
